@@ -637,7 +637,7 @@ class Appui
   {
     if ($this->check()) {
       if (empty($this->_routes_file)) {
-        $app_path = $this->appPath();
+        $app_path = $this->appPath(true);
         if (function_exists('\\yaml_parse')
             && $this->_currentFs->isFile($app_path.'cfg/routes.yml')
         ) {
@@ -664,7 +664,7 @@ class Appui
   {
     if ($this->check()) {
       if (empty($this->_settings_file)) {
-        $app_path = $this->appPath();
+        $app_path = $this->appPath(true);
         if (function_exists('\\yaml_parse')
             && $this->_currentFs->isFile($app_path.'cfg/settings.yml')
         ) {
@@ -1274,7 +1274,7 @@ class Appui
   public function getPublicKey(bool $create = false): ?string
   {
     if ($this->check()) {
-      $path = $this->appPath().'cfg/cert';
+      $path = $this->appPath(true).'cfg/cert';
       if (!$this->_currentFs->isFile($path.'_rsa.pub') && $create) {
         try {
           Enc::generateCertFiles($path);
