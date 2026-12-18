@@ -67,8 +67,8 @@ trait DbCache
 
   protected function dbCacheOnAfterUpdate(InternalEvent $o): InternalEvent
   {
-    X::log(['passing by'], 'dbTraitCache-afterupdate-ids');
     if ($ids = $o->getResponse()) {
+      X::log(['passing by', $ids], 'dbTraitCache-afterupdate-ids');
       foreach ($ids as $id) {
         $this->dbTraitCacheSet($id);
       }
