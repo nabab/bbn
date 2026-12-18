@@ -36,7 +36,10 @@ class Cache extends Basic implements CacheInterface
   private array|string $host;
   private int $port;
 
-  protected const LOCAL_CACHE_LENGTH = 60;
+  protected const LOCAL_CACHE_LENGTH = 60;    // payload entries
+  protected const LOCAL_INFO_LENGTH  = 5;     // __info / __keys metadata
+  protected const LOCAL_MISS_LENGTH  = 5;     // negative (absent key) entries
+  protected const LOCAL_CACHE_MAX   = 500;   // hard cap on local entries
 
   protected bool $isRecording = false;
 
@@ -56,7 +59,7 @@ class Cache extends Basic implements CacheInterface
 
   protected static string $sep = '/';
 
-  protected static $instance;
+  protected static Cache $instance;
 
   protected string $path;
 
@@ -68,30 +71,9 @@ class Cache extends Basic implements CacheInterface
 
   protected int $ttl;
 
-  protected $prefix;
+  protected string $prefix;
 
   protected array $localCache = [];
-
-
-  /**
-   * @param string $key
-   * @param string $path
-   * @return string
-   */
-  public static function _file(string $key, string $path): string
-  {
-    return self::_dir($key, $path) . '/' . self::_sanitize(X::basename($key)) . '.bbn.cache';
-  }
-
-  private static function setMaxTtl(): void
-  {
-    self::$max_ttl ??= defined('BBN_MAX_TTL') ? constant('BBN_MAX_TTL') : 90 * 24 * 3600;
-  }
-
-  private static function setSeparator(string $sep): void
-  {
-    self::$sep = $sep;
-  }
 
 
   /**
@@ -100,7 +82,7 @@ class Cache extends Basic implements CacheInterface
    * @param $value
    * @return string The hash
    */
-  public static function makeHash($value): string
+  public static function makeHash(mixed $value): string
   {
     if (is_object($value) || is_array($value) || !$value) {
       $value = serialize($value);
@@ -472,28 +454,22 @@ class Cache extends Basic implements CacheInterface
    */
   public function hasRaw($key): bool
   {
-    if (array_key_exists($key, $this->localCache)) {
-      if (time() < $this->localCache[$key]['expire']) {
-        return true;
-      } else {
-        unset($this->localCache[$key]);
-      }
+    // Locks must always be read live: a cached "locked" would deadlock the process
+    $isLock = str_starts_with((string) $key, 'lock' . self::$sep);
+    if (!$isLock && ($hit = $this->localRead($key))) {
+      return (bool) $hit['has'];
     }
 
     if (self::$type) {
       switch (self::$type) {
         case 'apc':
           return (bool) call_user_func('\\apcu_exists', $key);
-
         case 'redis':
-          return $this->obj->exists($key);
-
+          return (bool) $this->obj->exists($key);
         case 'memcache':
           return (bool) $this->obj->get($key);
-
         case 'files':
-          $file = self::_file($key, $this->path);
-          return is_file($file);
+          return is_file(self::_file($key, $this->path));
       }
     }
 
@@ -504,18 +480,19 @@ class Cache extends Basic implements CacheInterface
   public function has($key): bool
   {
     $t = $this->info($key);
-    if ($t) {
-      $newKey = "{$key}" . self::$sep . "{$t['version']}";
-      if ($this->hasRaw($newKey)) {
-        return true;
-      } else {
-        $this->delete($key);
-      }
+    if (!$t || empty($t['version'])) {
+      return false;
     }
 
+    $newKey = "{$key}" . self::$sep . "{$t['version']}";
+    if ($this->hasRaw($newKey)) {
+      return true;
+    }
+
+    // Drop the stale local entries only; backend cleanup belongs to deleteByIndex()/deleteAll()
+    $this->localForget($key, $newKey, "{$key}" . self::$sep . "__info");
     return false;
   }
-
 
   /**
    * Deletes all the cache from the given path or globally if none is given.
@@ -551,8 +528,9 @@ class Cache extends Basic implements CacheInterface
       }
     }
 
+    $prefix = rtrim(trim((string) $start), '*');
     foreach (array_keys($this->localCache) as $k) {
-      if (mb_ereg_replace('\*', '.*', $st) === $k) {
+      if (($prefix === '') || str_starts_with($k, $prefix)) {
         unset($this->localCache[$k]);
       }
     }
@@ -599,23 +577,10 @@ class Cache extends Basic implements CacheInterface
 
 
   /**
-   * Returns the cache object (array) as stored.
-   *
-   * @param string $key The name of the item
-   * @param int    $ttl  The cache length
-   * @return null|array
+   * Backend read only, no local cache involved.
    */
-  private function getRaw(string $key, bool $fromLocal = true): mixed
+  private function fetchRaw(string $key): mixed
   {
-    $t = null;
-    if ($fromLocal && array_key_exists($key, $this->localCache)) {
-      if (time() < $this->localCache[$key]['expire']) {
-        return $this->localCache[$key]['value'];
-      } else {
-        unset($this->localCache[$key]);
-      }
-    }
-
     if (!isset(self::$type)) {
       throw new Exception(X::_("The cache engine is not set"));
     }
@@ -625,26 +590,23 @@ class Cache extends Basic implements CacheInterface
         if (!function_exists('\\apcu_exists')) {
           throw new Exception(X::_("The APC extension doesn't seem to be installed"));
         }
-
         if (call_user_func('\\apcu_exists', $key)) {
           try {
-            $t = call_user_func('\\apcu_fetch', $key);
+            return call_user_func('\\apcu_fetch', $key);
           } catch (Exception $e) {
             return null;
           }
         }
-        break;
+        return null;
+
       case 'redis':
         try {
           $tmp = $this->obj->get($key);
         } catch (Exception $e) {
           return null;
         }
-        if ($tmp) {
-          $t = unserialize($tmp);
-        }
+        return $tmp ? unserialize($tmp) : null;
 
-        break;
       case 'memcache':
         try {
           $tmp = $this->obj->get($key);
@@ -653,29 +615,39 @@ class Cache extends Basic implements CacheInterface
           $this->log(X::_("Error while fetching cache for key %s: %s", $key, $e->getMessage()));
           return null;
         }
+        return ($rc === \Memcached::RES_SUCCESS) ? unserialize($tmp) : null;
 
-        if ($rc === \Memcached::RES_SUCCESS) {
-          $t = unserialize($tmp);
-        }
-        break;
       case 'files':
         $file = self::_file($key, $this->path);
         if ($this->obj->isFile($file)) {
           $tmp = $this->obj->getContents($file);
           if ($tmp !== false) {
-            $t = unserialize($tmp);
+            return unserialize($tmp);
           }
         }
-        break;
+        return null;
     }
 
-    $this->localCache[$key] = [
-      'value' => $t,
-      'expire' => time() + self::LOCAL_CACHE_LENGTH
-    ];
-    return $t;
+    return null;
   }
 
+  /**
+   * Returns the cache object (array) as stored.
+   *
+   * @param string $key The name of the item
+   * @param int    $ttl  The cache length
+   * @return null|array
+   */
+  private function getRaw(string $key, bool $fromLocal = true, ?int $localLength = null): mixed
+  {
+    if ($fromLocal && ($hit = $this->localRead($key))) {
+      return $hit['value'];
+    }
+
+    $t = $this->fetchRaw($key);
+    $this->localWrite($key, $t, $localLength ?? $this->localLengthFor($key));
+    return $t;
+  }
 
   /**
    * Returns the cache value, false otherwise.
@@ -701,14 +673,21 @@ class Cache extends Basic implements CacheInterface
     }
 
     $payloadKey = "{$key}" . self::$sep . "{$info['version']}";
-    if (!$this->hasRaw($payloadKey)) {
+
+    if ($hit = $this->localRead($payloadKey)) {
+      return $hit['has'] ? $hit['value'] : $notFoundValue;
+    }
+
+    $value = $this->getRaw($payloadKey);
+
+    // Only pay for the existence probe when the value is null (cached null vs. absent key)
+    if (($value === null) && !$this->hasRaw($payloadKey)) {
       $this->delete($key);
       return $notFoundValue;
     }
 
-    return $this->getRaw($payloadKey) ?? $notFoundValue;
+    return $value ?? $notFoundValue;
   }
-
 
   /**
    * Removes the given item from the cache.
@@ -789,13 +768,9 @@ class Cache extends Basic implements CacheInterface
           break;
       }
 
-      foreach ($keys as $k) {
-        if (isset($this->localCache[$k])) {
-          unset($this->localCache[$k]);
-        }
-      }
     }
 
+    $this->localForget(...$keys);
     return $ret;
   }
 
@@ -847,9 +822,7 @@ class Cache extends Basic implements CacheInterface
           break;
       }
 
-      if (isset($this->localCache[$key])) {
-        unset($this->localCache[$key]);
-      }
+      $this->localForget($key);
     }
 
     return $ret;
@@ -933,9 +906,12 @@ class Cache extends Basic implements CacheInterface
 
   public function info(string $key): ?array
   {
-    $sep = self::$sep;
-    $infoKey = "{$key}{$sep}__info";
-    return $this->getRaw($infoKey, false) ?? null;
+    $infoKey = "{$key}" . self::$sep . "__info";
+    if ($hit = $this->localRead($infoKey)) {
+      return is_array($hit['value']) ? $hit['value'] : null;
+    }
+    $info = $this->getRaw($infoKey, true, self::LOCAL_INFO_LENGTH);
+    return is_array($info) ? $info : null;
   }
 
   /**
@@ -1006,9 +982,9 @@ class Cache extends Basic implements CacheInterface
    * @param int    $ttl  The cache length
    * @return mixed
    */
-  public function getFull(string $key): ?array
+  public function getFull(string $key, bool $local = true): ?array
   {
-    return $this->getRaw($key);
+    return $this->getRaw($key, $local);
   }
 
 
@@ -1237,15 +1213,15 @@ class Cache extends Basic implements CacheInterface
   public function getAnew(string $key, $notFoundValue = null): mixed
   {
     $sep = self::$sep;
-    if (array_key_exists("{$key}{$sep}__info", $this->localCache)) {
-      $info = $this->localCache["{$key}{$sep}__info"]['value'];
-      $payloadKey = "{$key}" . self::$sep . "{$info['version']}";
-      $this->deleteLocalCache("{$key}{$sep}__info", $key, $payloadKey);
+    if ($hit = $this->localRead("{$key}{$sep}__info")) {
+      $info = $hit['value'];
+      if (is_array($info) && !empty($info['version'])) {
+        $this->localForget("{$key}{$sep}__info", "{$key}{$sep}{$info['version']}", $key);
+      }
     }
 
     return $this->get($key, $notFoundValue);
   }
-
 
   public function browse(string $path = ''): array
   {
@@ -1760,6 +1736,70 @@ class Cache extends Basic implements CacheInterface
     return $count;
   }
 
+  /**
+   * Reads a local entry, dropping it if expired. Returns [] on miss.
+   */
+  protected function localRead(string $key): array
+  {
+    if (!array_key_exists($key, $this->localCache)) {
+      return [];
+    }
+    $entry = $this->localCache[$key];
+    if (microtime(true) >= $entry['expire']) {
+      unset($this->localCache[$key]);
+      return [];
+    }
+    return $entry;
+  }
+
+  protected function localWrite(string $key, mixed $value, int $length): void
+  {
+    if (!isset($this->localCache[$key]) && count($this->localCache) >= self::LOCAL_CACHE_MAX) {
+      $this->localSweep();
+    }
+    $this->localCache[$key] = [
+      'value'  => $value,
+      'has'    => ($value !== null),
+      'expire' => microtime(true) + $length
+    ];
+  }
+
+  protected function localForget(string ...$keys): void
+  {
+    foreach ($keys as $k) {
+      unset($this->localCache[$k]);
+    }
+  }
+
+  protected function localSweep(): void
+  {
+    $now = microtime(true);
+    foreach ($this->localCache as $k => $e) {
+      if ($now >= $e['expire']) {
+        unset($this->localCache[$k]);
+      }
+    }
+    while (count($this->localCache) >= self::LOCAL_CACHE_MAX) {
+      $oldest = null;
+      $oldestAt = PHP_FLOAT_MAX;
+      foreach ($this->localCache as $k => $e) {
+        if ($e['expire'] < $oldestAt) {
+          $oldestAt = $e['expire'];
+          $oldest = $k;
+        }
+      }
+      unset($this->localCache[$oldest]);
+    }
+  }
+
+  /** Metadata keys are short-lived so cross-process writes stay visible quickly. */
+  protected function localLengthFor(string $key): int
+  {
+    if (str_ends_with($key, '__info') || str_ends_with($key, '__keys')) {
+      return self::LOCAL_INFO_LENGTH;
+    }
+    return self::LOCAL_CACHE_LENGTH;
+  }
 
   private function getAllKeysMemCache()
   {
@@ -1826,7 +1866,7 @@ class Cache extends Basic implements CacheInterface
    */
   private static function _init(?string $engine = null): bool
   {
-    if (!self::$instance) {
+    if (!isset(self::$instance)) {
       $tmp = false;
       try {
         $tmp = new Cache($engine);
@@ -1856,7 +1896,6 @@ class Cache extends Basic implements CacheInterface
 
   private static function _sanitize($st)
   {
-    return $st;
     $st = mb_ereg_replace("([^\w\s\d\-_~,;\/\[\]\(\).])", '', $st);
     $st = mb_ereg_replace("([\.]{2,})", '', $st);
     return $st;
@@ -1893,4 +1932,25 @@ class Cache extends Basic implements CacheInterface
       )
     );
   }
+
+  /**
+   * @param string $key
+   * @param string $path
+   * @return string
+   */
+  public static function _file(string $key, string $path): string
+  {
+    return self::_dir($key, $path) . '/' . self::_sanitize(X::basename($key)) . '.bbn.cache';
+  }
+
+  private static function setMaxTtl(): void
+  {
+    self::$max_ttl ??= defined('BBN_MAX_TTL') ? constant('BBN_MAX_TTL') : 90 * 24 * 3600;
+  }
+
+  private static function setSeparator(string $sep): void
+  {
+    self::$sep = $sep;
+  }
+
 }
