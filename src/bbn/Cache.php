@@ -638,15 +638,13 @@ class Cache extends Basic implements CacheInterface
    * @param int    $ttl  The cache length
    * @return null|array
    */
-  private function getRaw(string $key, bool $fromLocal = true, ?int $localLength = null): mixed
+  private function getRaw(string $key, bool $fromLocal = true): mixed
   {
-    if ($fromLocal && ($hit = $this->localRead($key))) {
-      return $hit['value'];
-    }
+      if ($fromLocal && ($hit = $this->localRead($key))) {
+        return $hit['value'];
+      }
 
-    $t = $this->fetchRaw($key);
-    $this->localWrite($key, $t, $localLength ?? $this->localLengthFor($key));
-    return $t;
+      return $this->fetchRaw($key);
   }
 
   /**
@@ -686,6 +684,8 @@ class Cache extends Basic implements CacheInterface
       return $notFoundValue;
     }
 
+    // The local cache is written only with the FINAL (versioned) backend key
+    $this->localWrite($payloadKey, $value, self::LOCAL_CACHE_LENGTH);
     return $value ?? $notFoundValue;
   }
 
@@ -910,7 +910,9 @@ class Cache extends Basic implements CacheInterface
     if ($hit = $this->localRead($infoKey)) {
       return is_array($hit['value']) ? $hit['value'] : null;
     }
-    $info = $this->getRaw($infoKey, true, self::LOCAL_INFO_LENGTH);
+
+    $info = $this->fetchRaw($infoKey);
+    $this->localWrite($infoKey, $info, self::LOCAL_INFO_LENGTH); // drop if you want strictly get/set only
     return is_array($info) ? $info : null;
   }
 
@@ -984,7 +986,23 @@ class Cache extends Basic implements CacheInterface
    */
   public function getFull(string $key, bool $local = true): ?array
   {
-    return $this->getRaw($key, $local);
+    $info = $this->info($key);
+    if (!$info || empty($info['version']) || !isset($info['expire'])) {
+      return null;
+    }
+
+    if ($info['expire'] <= microtime(true)) {
+      $this->delete($key);
+      return null;
+    }
+
+    $payloadKey = "{$key}" . self::$sep . "{$info['version']}";
+
+    if ($local && ($hit = $this->localRead($payloadKey))) {
+      return $hit ?: null;
+    }
+
+    return $this->getRaw($payloadKey);
   }
 
 
@@ -1626,7 +1644,13 @@ class Cache extends Basic implements CacheInterface
   {
     $sep = $this->getSeparator();
     $indexKey = $path === '' ? '__keys' : $path . $sep . '__keys';
-    return $this->getRaw($indexKey) ?: [];
+    if ($hit = $this->localRead($indexKey)) {
+      return is_array($hit['value']) ? $hit['value'] : [];
+    }
+
+    $keys = $this->fetchRaw($indexKey) ?: [];
+    $this->localWrite($indexKey, $keys, self::LOCAL_INFO_LENGTH); // drop if you want strictly get/set only
+    return $keys;
   }
 
   protected function deleteKeysIndex(string $path = ''): bool
