@@ -74,7 +74,7 @@ class Entity
           $this->id = $uid;
         }
         else {
-          throw new Exception(X::_("The entity %s does not exist", $id));
+          throw new Exception(X::_("The entity %s does not exist", $id), 100);
         }
       }
       elseif ($this->entities->exists($id)) {
@@ -82,14 +82,14 @@ class Entity
         $this->id = $id;
       }
       else {
-        throw new Exception(X::_("The entity %s does not exist", $id));
+        throw new Exception(X::_("The entity %s does not exist", $id), 100);
       }
     }
     elseif ($this->entities->exists($id)) {
       $this->id = $id;
     }
     else {
-      throw new Exception(X::_("The entity does not exist"));
+      throw new Exception(X::_($this->class_cfg['errors'][100] ?? "The entity does not exist"), 100);
     }
 
 

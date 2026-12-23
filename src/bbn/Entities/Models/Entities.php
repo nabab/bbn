@@ -109,6 +109,9 @@ abstract class Entities extends DbCls
         ],
       ],
     ],
+    "errors" => [
+      100 => "The entity does not exist"
+    ]
   ];
 
   protected $defaultCountry;
